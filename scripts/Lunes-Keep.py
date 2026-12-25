@@ -598,6 +598,13 @@ def _gui_click(sb, box) -> bool:
     except Exception:
         pass
     logger.info(f"🖱️ PyAutoGUI 屏幕坐标点击 Turnstile ({sx}, {sy})")
+    try:
+        import pyautogui
+        sw, sh = pyautogui.size()
+        if sy > sh - 50 or sx > sw - 10:
+            logger.warning(f"⚠️ 点击坐标接近/超出屏幕边缘 (屏幕 {sw}x{sh})，可能点到任务栏或屏幕外")
+    except Exception:
+        pass
     # 确保 Chrome 窗口在前台（Windows 上若别的窗口有焦点，PyAutoGUI 可能点到别处）
     if os.name == "nt":
         try:
@@ -654,12 +661,21 @@ def click_turnstile(sb) -> bool:
     """定位 Turnstile（light DOM 容器坐标优先，CDP 穿透兜底）-> 断开驱动 + PyAutoGUI 点击。"""
     # 先把组件滚到视口中间，避免组件在折叠线以下时点击落到屏幕外
     try:
-        js(sb, r"""
+        info = js(sb, r"""
             var c = document.querySelector('form div[style*="min-height: 65px"]')
                  || document.querySelector('div[style*="min-height: 65px"]');
-            if (c) c.scrollIntoView({block: 'center'});
-            return true;
-        """, True)
+            if (!c) return null;
+            c.scrollIntoView({block: 'center'});
+            var r = c.getBoundingClientRect();
+            var ih = window.innerHeight || document.documentElement.clientHeight;
+            if (r.bottom > ih - 5) {
+                window.scrollBy(0, r.bottom - ih + 90);
+                r = c.getBoundingClientRect();
+            }
+            return {top: Math.round(r.top), bottom: Math.round(r.bottom), ih: ih};
+        """, None)
+        if isinstance(info, dict):
+            logger.info(f"📐 Turnstile 滚动后位置: top={info.get('top')} bottom={info.get('bottom')} 视口高={info.get('ih')}")
         time.sleep(0.3)
     except Exception:
         pass
@@ -1033,6 +1049,18 @@ def betadash_login(
                 sb_kwargs["proxy"] = proxy
 
             with SB(**sb_kwargs) as sb:
+                # GitHub Windows runner 屏幕只有 1024x768，Chrome 默认窗口高度会盖住
+                # 底部任务栏，导致 Turnstile 在视口底部时屏幕点击落到任务栏上
+                # （上次日志：视口 cy=615 → 屏幕 y=764，正好点进任务栏）。
+                # 这里把窗口缩到任务栏上方，页面因此可滚动，scrollIntoView 才能把
+                # 组件滚到视口中间，点击坐标落在可见区域。
+                try:
+                    sb.driver.set_window_size(1000, 700)
+                    sb.driver.set_window_position(0, 0)
+                    logger.info("🪟 窗口已调整为 1000x700 @ (0,0)，避开任务栏")
+                except Exception as e:
+                    logger.warning(f"调整窗口大小失败: {e}")
+
                 init_status = handle_initial_page(sb, email)
                 if init_status is None:
                     result["message"] = "Cloudflare 绕过失败或登录表单未找到"
