@@ -128,6 +128,10 @@ def build_stealth_js() -> str:
 
 
 BROWSER_TIMEZONE = (os.environ.get("BROWSER_TIMEZONE") or "").strip()
+# 真实屏幕宽度（DIP）。必须在注入 screen.width 伪装之前读取：
+# _gui_click 的 DPI 换算要用真实值，否则 1024 宽的 runner 会被按
+# 伪装后的 1920 误算成 0.53 倍，点击坐标偏移到错误位置。
+REAL_SCREEN_W = 0
 
 
 def lookup_timezone(ip: str, proxy_server: str = "") -> str:
@@ -162,6 +166,15 @@ def apply_page_hooks(sb):
     """每次 uc_open_with_reconnect / 跳转之后注入：CDP UA+客户端提示头一致 + 指纹伪装。
     UC 模式下 execute_cdp_cmd 是临时会话，Page.addScriptToEvaluateOnNewDocument
     不会对后续页面生效，所以必须在每次页面加载完成后直接注入当前文档。"""
+    global REAL_SCREEN_W
+    try:
+        if not REAL_SCREEN_W:
+            w = js(sb, "return window.screen ? screen.width : 0;", 0) or 0
+            if w:
+                REAL_SCREEN_W = int(w)
+                logger.info(f"🖥️ 真实屏幕宽度(DIP): {REAL_SCREEN_W}")
+    except Exception:
+        pass
     try:
         ua = js(sb, "return navigator.userAgent;", "") or ""
         m = re.search(r"Chrome/(\d+)", ua)
@@ -574,9 +587,11 @@ def _gui_click(sb, box) -> bool:
     # Windows 高 DPI 缩放：pyautogui 用物理像素，JS 坐标是 DIP
     try:
         import pyautogui
-        screen_w_js = js(sb, "return screen.width;", 0) or 0
+        # 用注入伪装前记录的真实屏幕宽度，避免被 1920 的伪装值带偏
+        screen_w_js = REAL_SCREEN_W or js(sb, "return screen.width;", 0) or 0
         if screen_w_js:
             ratio = pyautogui.size().width / float(screen_w_js)
+            logger.info(f"🖥️ 屏幕: pyautogui={pyautogui.size()} 真实DIP宽={screen_w_js} ratio={ratio:.2f}")
             if 0.4 < ratio < 2.6 and abs(ratio - 1.0) > 0.02:
                 sx, sy = int(round(sx * ratio)), int(round(sy * ratio))
                 logger.info(f"🖥️ 检测到 DPI 缩放 {ratio:.2f}，修正点击坐标 ({sx}, {sy})")
@@ -637,6 +652,17 @@ def _gui_click(sb, box) -> bool:
 
 def click_turnstile(sb) -> bool:
     """定位 Turnstile（light DOM 容器坐标优先，CDP 穿透兜底）-> 断开驱动 + PyAutoGUI 点击。"""
+    # 先把组件滚到视口中间，避免组件在折叠线以下时点击落到屏幕外
+    try:
+        js(sb, r"""
+            var c = document.querySelector('form div[style*="min-height: 65px"]')
+                 || document.querySelector('div[style*="min-height: 65px"]');
+            if (c) c.scrollIntoView({block: 'center'});
+            return true;
+        """, True)
+        time.sleep(0.3)
+    except Exception:
+        pass
     box = None
     try:
         box = turnstile_box(sb)
