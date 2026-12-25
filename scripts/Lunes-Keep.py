@@ -5,8 +5,11 @@ import os
 import sys
 import time
 import re
+import json
+import random
 import platform
 import logging
+import subprocess
 import requests
 from datetime import datetime
 from pathlib import Path
@@ -26,6 +29,172 @@ logging.basicConfig(
     datefmt="%Y-%m-%d %H:%M:%S"
 )
 logger = logging.getLogger("lunes-keep")
+
+# Windows 控制台/CI 默认编码可能是 cp1252，打印中文和 emoji 会 UnicodeEncodeError
+for _stream in (sys.stdout, sys.stderr):
+    try:
+        _stream.reconfigure(encoding="utf-8", errors="replace")
+    except Exception:
+        pass
+
+
+# ================== 反检测 / CDP 辅助 ==================
+def js(sb, script, default=None):
+    """在页面执行 JS；兼容 WebDriver.execute_script 与 sb.cdp.evaluate。
+
+    WebDriver 的 execute_script 把脚本当函数体执行，需写成
+    'return (function(){...})();' 才能拿到返回值；sb.cdp.evaluate 只接受表达式。
+    """
+    iife = "(function(){\n" + script + "\n})()"
+    try:
+        result = sb.execute_script("return " + iife + ";")
+        return default if result is None else result
+    except Exception:
+        try:
+            result = sb.cdp.evaluate(iife)
+            return default if result is None else result
+        except Exception:
+            return default
+
+
+def _cdp_cmd(sb, method, params=None):
+    """兼容 UC 模式 (sb.driver) 与 CDP 模式 (sb.cdp) 发送 CDP 命令。"""
+    try:
+        return sb.driver.execute_cdp_cmd(method, params or {})
+    except Exception:
+        return sb.execute_cdp_cmd(method, params or {})
+
+
+def build_stealth_js() -> str:
+    """与 CDP Emulation.setUserAgentOverride 保持一致，替换 Xvfb/容器环境的
+    SwiftShader WebGL、低硬件并发、1280x1024 屏幕、空音频设备等自动化信号。"""
+    return r"""
+(function () {
+  try {
+    Object.defineProperty(Navigator.prototype, 'platform', {
+      get: function () { return 'Win32'; }, configurable: true
+    });
+    Object.defineProperty(Navigator.prototype, 'hardwareConcurrency', {
+      get: function () { return 8; }, configurable: true
+    });
+    Object.defineProperty(Navigator.prototype, 'deviceMemory', {
+      get: function () { return 8; }, configurable: true
+    });
+    try {
+      if (window.screen && screen.width < 1600) {
+        Object.defineProperty(Screen.prototype, 'width', {get: function () { return 1920; }, configurable: true});
+        Object.defineProperty(Screen.prototype, 'height', {get: function () { return 1080; }, configurable: true});
+        Object.defineProperty(Screen.prototype, 'availWidth', {get: function () { return 1920; }, configurable: true});
+        Object.defineProperty(Screen.prototype, 'availHeight', {get: function () { return 1040; }, configurable: true});
+      }
+    } catch (e) {}
+    try {
+      Object.defineProperty(Navigator.prototype, 'languages', {
+        get: function () { return ['en-US', 'en']; }, configurable: true
+      });
+    } catch (e) {}
+    var vendor = 'Google Inc. (NVIDIA)';
+    var renderer = 'ANGLE (NVIDIA, NVIDIA GeForce GTX 1060 6GB Direct3D11 vs_5_0 ps_5_0, D3D11)';
+    function patch(proto) {
+      if (!proto || !proto.getParameter) return;
+      var orig = proto.getParameter;
+      proto.getParameter = function (p) {
+        if (p === 37445) return vendor;
+        if (p === 37446) return renderer;
+        return orig.apply(this, arguments);
+      };
+    }
+    if (window.WebGLRenderingContext) patch(WebGLRenderingContext.prototype);
+    if (window.WebGL2RenderingContext) patch(WebGL2RenderingContext.prototype);
+    try {
+      if (navigator.mediaDevices && navigator.mediaDevices.enumerateDevices) {
+        var origEnum = navigator.mediaDevices.enumerateDevices.bind(navigator.mediaDevices);
+        var fakeDevs = [
+          {deviceId: 'default', kind: 'audioinput', label: '', groupId: 'default'},
+          {deviceId: 'communications', kind: 'audioinput', label: '', groupId: 'default'},
+          {deviceId: 'default', kind: 'audiooutput', label: '', groupId: 'default'},
+          {deviceId: 'communications', kind: 'audiooutput', label: '', groupId: 'default'}
+        ];
+        navigator.mediaDevices.enumerateDevices = function () {
+          return origEnum().then(function (list) {
+            return (list && list.length) ? list : fakeDevs;
+          }).catch(function () { return fakeDevs; });
+        };
+      }
+    } catch (e) {}
+  } catch (e) {}
+})();
+"""
+
+
+BROWSER_TIMEZONE = (os.environ.get("BROWSER_TIMEZONE") or "").strip()
+
+
+def lookup_timezone(ip: str, proxy_server: str = "") -> str:
+    try:
+        proxies = {"http": proxy_server, "https": proxy_server} if proxy_server else None
+        r = requests.get(f"http://ip-api.com/json/{ip}?fields=timezone", proxies=proxies, timeout=10)
+        return str((r.json() or {}).get("timezone") or "")
+    except Exception:
+        return ""
+
+
+def get_current_ip(proxy_server: str = "") -> str:
+    try:
+        proxies = {"http": proxy_server, "https": proxy_server} if proxy_server else None
+        r = requests.get("https://api.ipify.org", proxies=proxies, timeout=15)
+        return r.text.strip()
+    except Exception:
+        return ""
+
+
+def apply_timezone(sb, tz: str):
+    if not tz:
+        return
+    try:
+        _cdp_cmd(sb, "Emulation.setTimezoneOverride", {"timezoneId": tz})
+        logger.info(f"🕒 浏览器时区已匹配出口 IP: {tz}")
+    except Exception as e:
+        logger.warning(f"时区设置失败: {e}")
+
+
+def apply_page_hooks(sb):
+    """每次 uc_open_with_reconnect / 跳转之后注入：CDP UA+客户端提示头一致 + 指纹伪装。
+    UC 模式下 execute_cdp_cmd 是临时会话，Page.addScriptToEvaluateOnNewDocument
+    不会对后续页面生效，所以必须在每次页面加载完成后直接注入当前文档。"""
+    try:
+        ua = js(sb, "return navigator.userAgent;", "") or ""
+        m = re.search(r"Chrome/(\d+)", ua)
+        major = m.group(1) if m else "131"
+        ver_major = f"{major}.0.0.0"
+        _cdp_cmd(sb, "Emulation.setUserAgentOverride", {
+            "userAgent": ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+                          f"(KHTML, like Gecko) Chrome/{ver_major} Safari/537.36"),
+            "platform": "Win32",
+            "acceptLanguage": "en-US,en;q=0.9",
+            "userAgentMetadata": {
+                "brands": [
+                    {"brand": "Not?A_Brand", "version": "24"},
+                    {"brand": "Chromium", "version": major},
+                    {"brand": "Google Chrome", "version": major},
+                ],
+                "fullVersionList": [
+                    {"brand": "Not?A_Brand", "version": "24.0.0.0"},
+                    {"brand": "Chromium", "version": ver_major},
+                    {"brand": "Google Chrome", "version": ver_major},
+                ],
+                "platform": "Windows",
+                "platformVersion": "10.0.0",
+                "architecture": "x86",
+                "model": "",
+                "mobile": False,
+            },
+        })
+        js(sb, build_stealth_js(), None)
+        apply_timezone(sb, BROWSER_TIMEZONE)
+        logger.info(f"🎭 已伪装为 Windows Chrome {major} (CDP UA/头一致 + WebGL=NVIDIA + 1920x1080)")
+    except Exception as e:
+        logger.warning(f"注入指纹伪装失败: {type(e).__name__}: {str(e)[:120]}")
 
 
 # ================== 辅助函数 ==================
@@ -217,7 +386,7 @@ def bypass_cloudflare_interstitial(sb, email: str, max_attempts: int = 3) -> boo
     for attempt in range(max_attempts):
         logger.info(f"CF 绕过尝试 {attempt + 1}/{max_attempts}")
         try:
-            sb.uc_gui_click_captcha()
+            click_turnstile(sb)
             time.sleep(6)
             check_and_exit_on_rate_limit(sb, email)
             if not is_cloudflare_interstitial(sb):
@@ -231,6 +400,7 @@ def bypass_cloudflare_interstitial(sb, email: str, max_attempts: int = 3) -> boo
     try:
         sb.uc_open_with_reconnect(BETADASH_LOGIN_URL, reconnect_time=10)
         time.sleep(5)
+        apply_page_hooks(sb)
         check_and_exit_on_rate_limit(sb, email)
         if not is_cloudflare_interstitial(sb):
             logger.info("✅ 刷新后 Cloudflare 挑战已消失")
@@ -240,24 +410,279 @@ def bypass_cloudflare_interstitial(sb, email: str, max_attempts: int = 3) -> boo
     return False
 
 
+# Turnstile token：新版把 iframe 挂在 closed shadow root，页面里既没有
+# input[name="cf-turnstile-response"] 也没有 data-state；用官方
+# window.turnstile.getResponse() 读取，不修改 Cloudflare 的 API 对象。
+TURNSTILE_TOKEN_JS = r"""
+try {
+  if (window.turnstile && typeof window.turnstile.getResponse === 'function') {
+    var t = window.turnstile.getResponse();
+    if (t) return t;
+  }
+} catch (e) {}
+var el = document.querySelector('input[name="cf-turnstile-response"]');
+return el ? (el.value || '') : '';
+"""
+
+# 不依赖 CDP 的定位方式：登录页里 Turnstile 挂载容器是 light DOM 的
+# <div style="display:flex; min-height:65px; justify-content:center">，
+# 300x65 的 iframe 在其中水平居中、顶部对齐。
+TS_BOX_JS = r"""
+var c = document.querySelector('form div[style*="min-height: 65px"]');
+if (!c) {
+  var all = document.querySelectorAll('div[style*="min-height: 65px"]');
+  for (var i = 0; i < all.length; i++) {
+    var rr = all[i].getBoundingClientRect();
+    if (rr.width > 50 && rr.height > 30) { c = all[i]; break; }
+  }
+}
+if (!c) return null;
+var r = c.getBoundingClientRect();
+if (r.width < 50 || r.height < 20) return null;
+var w = Math.min(300, Math.round(r.width));
+var h = 65;
+var left = r.left + Math.max(0, (r.width - w) / 2);
+var top = r.top;
+return {
+  x: Math.round(left), y: Math.round(top), w: w, h: h,
+  cx: Math.round(left + 24), cy: Math.round(top + h / 2),
+  widgetId: ''
+};
+"""
+
+
+def turnstile_token(sb) -> str:
+    token = js(sb, TURNSTILE_TOKEN_JS, "")
+    return token if isinstance(token, str) else ""
+
+
+def turnstile_exists(sb) -> bool:
+    return bool(js(sb, r"""
+        return document.querySelector(
+            'input[name="cf-turnstile-response"], iframe[src*="challenges.cloudflare.com"], '
+            + 'iframe[id^="cf-chl-widget-"], .cf-turnstile'
+        ) !== null;
+    """, False))
+
+
+def turnstile_box(sb):
+    box = js(sb, TS_BOX_JS, None)
+    if box:
+        return box
+    try:
+        return turnstile_box_cdp(sb)
+    except Exception:
+        return None
+
+
+def turnstile_box_cdp(sb):
+    """CDP DOM.getDocument(pierce=True) 穿透 closed shadow root 找 iframe。"""
+    doc = _cdp_cmd(sb, "DOM.getDocument", {"depth": -1, "pierce": True})
+    root = (doc or {}).get("root")
+    if not root:
+        return None
+    found = [None]
+
+    def walk(node):
+        if found[0]:
+            return
+        attrs = {}
+        kv = node.get("attributes") or []
+        for i in range(0, len(kv) - 1, 2):
+            attrs[str(kv[i]).lower()] = kv[i + 1]
+        name = str(node.get("nodeName") or "").lower()
+        src = attrs.get("src", "")
+        wid = attrs.get("id", "") + " " + attrs.get("name", "")
+        if name == "iframe" and ("challenges.cloudflare.com" in src or "cf-chl-widget-" in wid):
+            found[0] = {"nodeId": node["nodeId"], "id": attrs.get("id", ""), "name": attrs.get("name", "")}
+            return
+        for child in node.get("children") or []:
+            walk(child)
+        for sh in node.get("shadowRoots") or []:
+            walk(sh)
+        cd = node.get("contentDocument")
+        if isinstance(cd, dict):
+            walk(cd)
+
+    walk(root)
+    if not found[0]:
+        return None
+    box = _cdp_cmd(sb, "DOM.getBoxModel", {"nodeId": found[0]["nodeId"]})
+    model = (box or {}).get("model") or {}
+    quad = model.get("content") or model.get("border")
+    if not quad or len(quad) < 8:
+        return None
+    xs, ys = quad[0::2], quad[1::2]
+    left, top = min(xs), min(ys)
+    w, h = max(xs) - left, max(ys) - top
+    if w < 50 or h < 20:
+        return None
+    return {
+        "x": round(left), "y": round(top), "w": round(w), "h": round(h),
+        "cx": round(left + min(24, w * 0.08)), "cy": round(top + h / 2),
+        "widgetId": found[0]["id"] or found[0]["name"] or "",
+    }
+
+
+def viewport_to_screen(sb, vx, vy):
+    """把视口 CSS 坐标换算成屏幕坐标（用于 PyAutoGUI 系统级鼠标）。"""
+    info = js(sb, r"""
+        return {
+          sx: (window.screenX || 0), sy: (window.screenY || 0),
+          ow: window.outerWidth || 0, oh: window.outerHeight || 0,
+          iw: window.innerWidth || 0, ih: window.innerHeight || 0
+        };
+    """, {}) or {}
+    sx = float(info.get("sx") or 0)
+    sy = float(info.get("sy") or 0)
+    ow = float(info.get("ow") or 0)
+    oh = float(info.get("oh") or 0)
+    iw = float(info.get("iw") or 0)
+    ih = float(info.get("ih") or 0)
+    left_border = max(0.0, (ow - iw) / 2.0)
+    top_bar = max(0.0, oh - ih)
+    return int(round(vx + sx + left_border)), int(round(vy + sy + top_bar))
+
+
+def _human_pyautogui_click(sx, sy):
+    """带曲线轨迹、随机停顿和小幅抖动的 PyAutoGUI 点击，比直线 moveTo 更像真人。"""
+    import pyautogui
+    for _ in range(random.randint(2, 4)):
+        pyautogui.moveTo(random.randint(max(0, sx - 420), sx + 420),
+                         random.randint(max(0, sy - 260), sy + 260),
+                         random.uniform(0.15, 0.45), pyautogui.easeInOutQuad)
+        time.sleep(random.uniform(0.08, 0.25))
+    start = pyautogui.position()
+    ctrl = (start[0] + random.randint(-160, 160), start[1] + random.randint(-120, 120))
+    steps = random.randint(25, 40)
+    for i in range(steps + 1):
+        t = i / steps
+        x = (1 - t) ** 2 * start[0] + 2 * (1 - t) * t * ctrl[0] + t ** 2 * sx
+        y = (1 - t) ** 2 * start[1] + 2 * (1 - t) * t * ctrl[1] + t ** 2 * sy
+        pyautogui.moveTo(x + random.uniform(-1.2, 1.2), y + random.uniform(-1.2, 1.2))
+        time.sleep(random.uniform(0.006, 0.018))
+    time.sleep(random.uniform(0.15, 0.4))
+    pyautogui.moveTo(sx + random.uniform(-1.5, 1.5), sy + random.uniform(-1.5, 1.5))
+    time.sleep(random.uniform(0.05, 0.15))
+    pyautogui.click()
+
+
+def _gui_click(sb, box) -> bool:
+    """UC 模式标准做法：断开 chromedriver -> PyAutoGUI 系统级鼠标点击 -> 重连。
+    点击期间没有 CDP/WebDriver 连接，Turnstile 不会因检测到自动化连接而报 600010。"""
+    sx, sy = viewport_to_screen(sb, box["cx"], box["cy"])
+    # Windows 高 DPI 缩放：pyautogui 用物理像素，JS 坐标是 DIP
+    try:
+        import pyautogui
+        screen_w_js = js(sb, "return screen.width;", 0) or 0
+        if screen_w_js:
+            ratio = pyautogui.size().width / float(screen_w_js)
+            if 0.4 < ratio < 2.6 and abs(ratio - 1.0) > 0.02:
+                sx, sy = int(round(sx * ratio)), int(round(sy * ratio))
+                logger.info(f"🖥️ 检测到 DPI 缩放 {ratio:.2f}，修正点击坐标 ({sx}, {sy})")
+    except Exception:
+        pass
+    logger.info(f"🖱️ PyAutoGUI 屏幕坐标点击 Turnstile ({sx}, {sy})")
+    # 确保 Chrome 窗口在前台（Windows 上若别的窗口有焦点，PyAutoGUI 可能点到别处）
+    if os.name == "nt":
+        try:
+            import ctypes
+            from ctypes import wintypes
+            user32 = ctypes.windll.user32
+            found = []
+            Proc = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+
+            def _cb(hwnd, lparam):
+                if not user32.IsWindowVisible(hwnd):
+                    return True
+                cls = ctypes.create_unicode_buffer(256)
+                user32.GetClassNameW(hwnd, cls, 256)
+                if cls.value == "Chrome_WidgetWin_1":
+                    found.append(hwnd)
+                return True
+
+            user32.EnumWindows(Proc(_cb), 0)
+            for hwnd in found:
+                user32.ShowWindow(hwnd, 9)  # SW_RESTORE
+                user32.SetForegroundWindow(hwnd)
+        except Exception:
+            pass
+    disconnected = False
+    try:
+        try:
+            if hasattr(sb.driver, "disconnect"):
+                sb.driver.disconnect()
+                disconnected = True
+                time.sleep(0.4)
+        except Exception as e:
+            logger.warning(f"断开驱动失败（继续尝试点击）: {type(e).__name__}: {str(e)[:100]}")
+        try:
+            _human_pyautogui_click(sx, sy)
+        except ImportError:
+            from seleniumbase.core.browser_launcher import install_pyautogui_if_missing
+            install_pyautogui_if_missing(sb.driver)
+            _human_pyautogui_click(sx, sy)
+        time.sleep(0.5)
+        return True
+    except Exception as e:
+        logger.warning(f"PyAutoGUI 点击失败: {type(e).__name__}: {str(e)[:120]}")
+        return False
+    finally:
+        if disconnected:
+            try:
+                sb.driver.reconnect(2)
+            except Exception as e:
+                logger.warning(f"驱动重连失败: {type(e).__name__}: {str(e)[:120]}")
+
+
+def click_turnstile(sb) -> bool:
+    """定位 Turnstile（light DOM 容器坐标优先，CDP 穿透兜底）-> 断开驱动 + PyAutoGUI 点击。"""
+    box = None
+    try:
+        box = turnstile_box(sb)
+    except Exception as e:
+        logger.warning(f"定位 Turnstile 失败: {type(e).__name__}: {str(e)[:120]}")
+    if box:
+        logger.info(f"🎯 已定位 Turnstile: {box}")
+        if _gui_click(sb, box):
+            return True
+    if hasattr(sb, "uc_gui_click_captcha"):
+        try:
+            logger.info("🖱️ 使用 SeleniumBase uc_gui_click_captcha 点击 Turnstile ...")
+            sb.uc_gui_click_captcha(frame="iframe")
+            time.sleep(2)
+            return True
+        except Exception as e:
+            logger.warning(f"uc_gui_click_captcha 失败: {type(e).__name__}: {str(e)[:120]}")
+    return False
+
+
+def reset_turnstile(sb):
+    """turnstile.reset() 需传挂载容器元素或 widgetId，不带参数不会生效。"""
+    js(sb, r"""
+      try {
+        if (window.turnstile && window.turnstile.reset) {
+          var c = document.querySelector('form div[style*="min-height: 65px"]');
+          if (c) { window.turnstile.reset(c); }
+          else {
+            var d = document.querySelector('div[style*="min-height: 65px"]');
+            if (d) window.turnstile.reset(d);
+          }
+        }
+      } catch (e) {}
+      return true;
+    """, True)
+
+
 def wait_for_turnstile_success(sb, timeout: int = 30) -> bool:
     logger.info("等待 Turnstile 验证...")
     start = time.time()
     while time.time() - start < timeout:
         try:
-            success = sb.execute_script('''
-                var resp = document.querySelector('input[name="cf-turnstile-response"]');
-                if (resp && resp.value && resp.value.length > 20) return true;
-                var grecap = document.querySelector('textarea[name="g-recaptcha-response"]');
-                if (grecap && grecap.value && grecap.value.length > 20) return true;
-                var iframe = document.querySelector('iframe[src*="challenges.cloudflare.com"]');
-                if (iframe && iframe.getAttribute("data-state") === "solved") return true;
-                return false;
-            ''')
-            if success:
-                logger.info("✅ Turnstile 验证成功")
+            if turnstile_token(sb):
+                logger.info("✅ Turnstile 验证成功 (token 已生成)")
                 return True
-        except:
+        except Exception:
             pass
         time.sleep(1)
     logger.warning("⏰ Turnstile 验证超时")
@@ -287,6 +712,7 @@ def handle_initial_page(sb, email: str) -> Optional[str]:
     logger.info("访问登录页...")
     sb.uc_open_with_reconnect(BETADASH_LOGIN_URL, reconnect_time=8)
     time.sleep(4)
+    apply_page_hooks(sb)
 
     check_and_exit_on_rate_limit(sb, email)
 
@@ -301,6 +727,7 @@ def handle_initial_page(sb, email: str) -> Optional[str]:
         clear_browser_state(sb)
         sb.uc_open_with_reconnect(BETADASH_LOGIN_URL, reconnect_time=8)
         time.sleep(4)
+        apply_page_hooks(sb)
         check_and_exit_on_rate_limit(sb, email)
         current_url = sb.get_current_url()
         logger.info(f"强制导航后URL: {mask_url(current_url)}")
@@ -368,13 +795,17 @@ def fill_and_submit(sb, email: str, password: str) -> bool:
         logger.info("Turnstile 未自动完成，尝试点击...")
         for click_attempt in range(3):
             try:
-                sb.uc_gui_click_captcha()
+                click_turnstile(sb)
                 logger.info(f"点击验证码第 {click_attempt + 1} 次")
             except Exception as e:
                 logger.warning(f"点击验证码异常 (第 {click_attempt + 1} 次): {e}")
             time.sleep(2)
             if wait_for_turnstile_success(sb, timeout=10):
                 break
+            if click_attempt < 2:
+                logger.info("🔄 重置 Turnstile 组件获取新挑战...")
+                reset_turnstile(sb)
+                time.sleep(2)
         else:
             logger.warning("Turnstile 多次尝试后仍未通过，尝试强制提交...")
 
@@ -425,6 +856,8 @@ def fill_and_submit(sb, email: str, password: str) -> bool:
         return False
 
     logger.info("✅ 登录成功！")
+    # 登录成功后已跳到仪表盘/新页面，重新注入 UA + 指纹 + 时区
+    apply_page_hooks(sb)
     return True
 
 
@@ -557,10 +990,18 @@ def betadash_login(
             sb_kwargs = dict(
                 uc=True,
                 test=True,
-                locale="en",
+                locale_code="en-US",
                 headed=not is_linux(),
                 user_data_dir=None,
-                chromium_arg="--disable-blink-features=AutomationControlled",
+                chromium_arg=",".join([
+                    "--disable-blink-features=AutomationControlled",
+                    # 软件 WebGL：Xvfb/无 GPU 环境下默认没有 WebGL，是 Turnstile 的明显自动化特征
+                    "--enable-unsafe-swiftshader",
+                    # 防止 QUIC(UDP) 绕过 socks5 代理直连暴露 runner 真实 IP
+                    "--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
+                    "--disable-dev-shm-usage",
+                    "--disable-quic",
+                ]),
             )
             if proxy:
                 sb_kwargs["proxy"] = proxy
@@ -621,7 +1062,26 @@ def main():
     proxy = os.environ.get("PROXY_SERVER")
     display = setup_display()
 
+    if is_linux():
+        logger.warning(
+            "⚠️ 检测到 Linux/Xvfb 环境：新版 Turnstile 即使完整伪装也会判 Verification failed，"
+            "建议改用 GitHub Actions 的 windows-latest runner（有交互式桌面）。"
+        )
+
     try:
+        # 按出口 IP 匹配浏览器时区（Cloudflare 会比对 IP 地理与时区）
+        global BROWSER_TIMEZONE
+        if not BROWSER_TIMEZONE:
+            try:
+                ip = get_current_ip(proxy or "")
+                if ip:
+                    logger.info(f"📍 当前出口 IP: {ip}")
+                    BROWSER_TIMEZONE = lookup_timezone(ip, proxy or "")
+                    if BROWSER_TIMEZONE:
+                        logger.info(f"🕒 按出口 IP 匹配时区: {BROWSER_TIMEZONE}")
+            except Exception as e:
+                logger.warning(f"获取出口 IP/时区失败: {e}")
+
         result = betadash_login(email, password, proxy, max_retries=1)
 
         notify_telegram(
