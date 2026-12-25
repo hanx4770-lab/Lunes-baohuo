@@ -677,8 +677,8 @@ def click_turnstile(sb) -> bool:
         if isinstance(info, dict):
             logger.info(f"📐 Turnstile 滚动后位置: top={info.get('top')} bottom={info.get('bottom')} 视口高={info.get('ih')}")
         time.sleep(0.3)
-    except Exception:
-        pass
+    except Exception as e:
+        logger.warning(f"Turnstile 滚动定位失败: {type(e).__name__}: {str(e)[:120]}")
     box = None
     try:
         box = turnstile_box(sb)
@@ -1043,23 +1043,18 @@ def betadash_login(
                     "--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
                     "--disable-dev-shm-usage",
                     "--disable-quic",
+                    # 关键：kiosk 全屏去掉地址栏/标签栏，视口高度从 ~605 变成 768。
+                    # 之前 Turnstile 在视口 y=583..648，而 innerHeight 只有 ~605，
+                    # 组件被视口底部裁掉、页面又滚不动，点屏幕 y=710 也够不到。
+                    "--kiosk",
                 ]),
             )
             if proxy:
                 sb_kwargs["proxy"] = proxy
 
             with SB(**sb_kwargs) as sb:
-                # GitHub Windows runner 屏幕只有 1024x768，Chrome 默认窗口高度会盖住
-                # 底部任务栏，导致 Turnstile 在视口底部时屏幕点击落到任务栏上
-                # （上次日志：视口 cy=615 → 屏幕 y=764，正好点进任务栏）。
-                # 这里把窗口缩到任务栏上方，页面因此可滚动，scrollIntoView 才能把
-                # 组件滚到视口中间，点击坐标落在可见区域。
-                try:
-                    sb.driver.set_window_size(1000, 700)
-                    sb.driver.set_window_position(0, 0)
-                    logger.info("🪟 窗口已调整为 1000x700 @ (0,0)，避开任务栏")
-                except Exception as e:
-                    logger.warning(f"调整窗口大小失败: {e}")
+                # 注意：不要在这里 set_window_size —— 会把 --kiosk 全屏退出，
+                # 视口又缩回 ~605 高，Turnstile 再次被裁掉。
 
                 init_status = handle_initial_page(sb, email)
                 if init_status is None:
