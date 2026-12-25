@@ -92,7 +92,18 @@ if [ "$OS_KIND" = "windows" ]; then
   SINGBOX_BIN="./sing-box.exe"
   $COMMAND "sing-box-${latest_version}-windows-${ARCH}.zip" \
     "https://github.com/SagerNet/sing-box/releases/download/v${latest_version}/sing-box-${latest_version}-windows-${ARCH}.zip"
-  unzip -o "sing-box-${latest_version}-windows-${ARCH}.zip" > /dev/null
+  # Windows 的 Git Bash 通常没有 unzip，依次回退到 python zipfile / PowerShell
+  ZIPFILE="sing-box-${latest_version}-windows-${ARCH}.zip"
+  if command -v unzip >/dev/null 2>&1; then
+    unzip -o "$ZIPFILE" > /dev/null
+  elif command -v python >/dev/null 2>&1; then
+    python -m zipfile -e "$ZIPFILE" . > /dev/null
+  elif command -v powershell >/dev/null 2>&1; then
+    powershell -NoProfile -Command "Expand-Archive -Path '$ZIPFILE' -DestinationPath '.' -Force"
+  else
+    echo "[ERROR] 没有可用的解压工具（unzip / python / powershell 均不可用）"
+    exit 1
+  fi
   mv "sing-box-${latest_version}-windows-${ARCH}/sing-box.exe" ./
   rm -f "sing-box-${latest_version}-windows-${ARCH}.zip"
   rm -rf "sing-box-${latest_version}-windows-${ARCH}"
