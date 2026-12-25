@@ -39,7 +39,9 @@ if [ "$OS_KIND" = "windows" ]; then
   mkdir -p .bin
   cat > .bin/curl <<'EOF'
 #!/usr/bin/env bash
-exec curl.exe "$@"
+# -L 必须加：GitHub Releases 的下载地址会 302 跳到 objects.githubusercontent.com，
+# 不加 -L 只会拿到空的重定向响应体，解压时报 BadZipFile。
+exec curl.exe -L "$@"
 EOF
   cat > .bin/wget <<'EOF'
 #!/usr/bin/env bash
@@ -53,7 +55,7 @@ while [ $# -gt 0 ]; do
     *)   url="$1"; shift ;;
   esac
 done
-exec curl.exe -s -o "$out" "$url"
+exec curl.exe -sL -o "$out" "$url"
 EOF
   chmod +x .bin/curl .bin/wget
   export PATH="$PWD/.bin:$PATH"
@@ -94,6 +96,16 @@ if [ "$OS_KIND" = "windows" ]; then
     "https://github.com/SagerNet/sing-box/releases/download/v${latest_version}/sing-box-${latest_version}-windows-${ARCH}.zip"
   # Windows 的 Git Bash 通常没有 unzip，依次回退到 python zipfile / PowerShell
   ZIPFILE="sing-box-${latest_version}-windows-${ARCH}.zip"
+  if [ ! -s "$ZIPFILE" ]; then
+    echo "[ERROR] sing-box 下载失败（文件为空或不存在）: $ZIPFILE"
+    exit 1
+  fi
+  if command -v python >/dev/null 2>&1 && ! python -c "import zipfile,sys; sys.exit(0 if zipfile.is_zipfile(r'$ZIPFILE') else 1)" 2>/dev/null; then
+    echo "[ERROR] 下载的文件不是有效 zip，前 200 字节:"
+    head -c 200 "$ZIPFILE" || true
+    echo
+    exit 1
+  fi
   if command -v unzip >/dev/null 2>&1; then
     unzip -o "$ZIPFILE" > /dev/null
   elif command -v python >/dev/null 2>&1; then
